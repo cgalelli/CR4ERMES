@@ -1,41 +1,7 @@
-#----------------------------------------------------------------------------
-# Setup the project
-cmake_minimum_required(VERSION 3.16...3.27)
-project(Run)
-
-#----------------------------------------------------------------------------
-# Find Geant4 package, activating all available UI and Vis drivers by default
-# You can set WITH_GEANT4_UIVIS to OFF via the command line or ccmake/cmake-gui
-# to build a batch mode only executable
-#
-option(WITH_GEANT4_UIVIS "Build example with Geant4 UI and Vis drivers" ON)
-if(WITH_GEANT4_UIVIS)
-  find_package(Geant4 REQUIRED ui_all vis_all)
-else()
-  find_package(Geant4 REQUIRED)
-endif()
-
-#----------------------------------------------------------------------------
-# Setup Geant4 include directories and compile definitions
-#
-include(${Geant4_USE_FILE})
-
-#----------------------------------------------------------------------------
-# Locate sources and headers for this project
-#
-include_directories(${PROJECT_SOURCE_DIR}/include 
-                    ${Geant4_INCLUDE_DIR})
-file(GLOB sources ${PROJECT_SOURCE_DIR}/src/*.cc)
-file(GLOB headers ${PROJECT_SOURCE_DIR}/include/*.hh)
-
-#----------------------------------------------------------------------------
-# Add the executable, and link it to the Geant4 libraries
-#
-add_executable(Run Run.cc ${sources} ${headers})
-target_link_libraries(Run ${Geant4_LIBRARIES} )
-
-#----------------------------------------------------------------------------
-# Install the executable to 'bin' directory under CMAKE_INSTALL_PREFIX
-#
-install(TARGETS Run DESTINATION bin)
-
+cmake_minimum_required(VERSION 3.16)
+project(cr4ermes CXX)
+find_package(Geant4 11 REQUIRED)
+add_executable(cr4ermes cr4ermes.cc Detector.cc Actions.cc)
+target_compile_features(cr4ermes PRIVATE cxx_std_17)
+target_include_directories(cr4ermes PRIVATE ${Geant4_INCLUDE_DIRS})
+target_link_libraries(cr4ermes PRIVATE ${Geant4_LIBRARIES})

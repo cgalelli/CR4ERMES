@@ -1,0 +1,30 @@
+# Atmospheric muons (sea-level spectrum) on a tilted hillside.
+# Geometry commands are PreInit only: one geometry per job.
+/control/verbose 1
+/run/numberOfThreads 2
+
+/cr4ermes/det/tiltTheta   30 deg     # slope of the hillside (zenith of the D1 normal)
+/cr4ermes/det/tiltPhi      0 deg
+/cr4ermes/det/slab1       50 m
+/cr4ermes/det/vein         1 m
+/cr4ermes/det/slab2       50 m
+/cr4ermes/det/d1X        100 cm
+/cr4ermes/det/d1Y        100 cm
+/cr4ermes/det/rockMaterial StdRock
+/cr4ermes/det/veinMaterial Quartz
+#/cr4ermes/det/veinEField  0 0 0     # kV/m, stack frame: hook for the piezo field
+
+/run/initialize
+
+/cr4ermes/gen/mode   flux
+/cr4ermes/gen/charge mixed
+/cr4ermes/gen/Emin   30 GeV        # below the rock threshold; exposure stays correct
+/cr4ermes/gen/Emax   100000 GeV
+# Aim window on the D2 top plane (stack frame): only muons whose straight line lands inside are
+# simulated. Keep it several metres larger than any D2 cut you apply offline.
+/cr4ermes/gen/aimX     0 m
+/cr4ermes/gen/aimY     0 m
+/cr4ermes/gen/aimHalfX 10 m
+/cr4ermes/gen/aimHalfY 10 m
+/cr4ermes/run/output out/flux_tilt30
+/run/beamOn 10000

@@ -1,0 +1,14 @@
+# Monoenergetic muons along the detector axis: energy scan (one output file per run).
+/control/verbose 1
+/run/numberOfThreads 2
+/cr4ermes/det/tiltTheta 0 deg
+/cr4ermes/det/slab1 50 m
+/cr4ermes/det/vein   1 m
+/cr4ermes/det/slab2 50 m
+/run/initialize
+
+/cr4ermes/gen/mode   gun
+/cr4ermes/gen/charge mu-
+/cr4ermes/gen/frame  stack
+/cr4ermes/gen/theta  0 deg
+/control/foreach macros/gun_one.mac E "50 200 1000 5000"
