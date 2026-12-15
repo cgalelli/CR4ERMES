@@ -1,7 +1,8 @@
 #include "Actions.hh"
 
 #include "G4AccumulableManager.hh"
-#include "G4AnalysisManager.hh"
+#include "G4Threading.hh"
+#include "G4AutoLock.hh"
 #include "G4Event.hh"
 #include "G4Exception.hh"
 #include "G4GenericMessenger.hh"
@@ -12,47 +13,41 @@
 #include "G4Run.hh"
 #include "G4Step.hh"
 #include "G4SystemOfUnits.hh"
-#include "G4VProcess.hh"
 #include "G4Version.hh"
 #include "Randomize.hh"
 
 #include <cmath>
+#include <cstdio>
 #include <fstream>
+#include <iomanip>
+#include <map>
 #include <random>
 #include <sstream>
+#include <vector>
 
 // =============================================================================================
 // Config
 // =============================================================================================
-Config::Config() : Emin(1 * GeV), Emax(100 * TeV), energy(100 * GeV), secWindow(5 * m)
+Config::Config() : Emin(1 * GeV), Emax(100 * TeV)
 {
   using Cmd = G4GenericMessenger::Command;
   auto idle = [](Cmd& c) -> Cmd& { c.SetStates(G4State_PreInit, G4State_Idle); c.SetToBeBroadcasted(false); return c; };
-
   fGen = new G4GenericMessenger(this, "/cr4ermes/gen/", "Primary muons");
-  idle(fGen->DeclareProperty("mode", mode, "flux = sea-level spectrum on D1; gun = fixed energy and direction"))
-    .SetCandidates("flux gun");
-  idle(fGen->DeclareProperty("charge", charge, "mu-, mu+ or mixed")).SetCandidates("mu- mu+ mixed");
-  idle(fGen->DeclareProperty("chargeRatio", chargeRatio, "N(mu+)/N(mu-) for charge = mixed"));
-  idle(fGen->DeclarePropertyWithUnit("Emin", "GeV", Emin, "flux mode: minimum total energy"));
-  idle(fGen->DeclarePropertyWithUnit("Emax", "GeV", Emax, "flux mode: maximum total energy"));
-  idle(fGen->DeclarePropertyWithUnit("energy", "GeV", energy, "gun mode: total energy"));
-  idle(fGen->DeclarePropertyWithUnit("theta", "deg", gunTheta, "gun mode: polar angle of the arrival direction"));
-  idle(fGen->DeclarePropertyWithUnit("phi", "deg", gunPhi, "gun mode: azimuth of the arrival direction"));
-  idle(fGen->DeclareProperty("frame", gunFrame, "gun mode: angles w.r.t. the D1 normal (stack) or the vertical (lab)"))
-    .SetCandidates("stack lab");
-  idle(fGen->DeclareProperty("spreadOnD1", spreadOnD1, "start uniformly on D1 (true) or at its centre (false)"));
-  idle(fGen->DeclarePropertyWithUnit("aimX", "m", aimX, "flux mode: aim window centre x on D2 top (stack frame)"));
-  idle(fGen->DeclarePropertyWithUnit("aimY", "m", aimY, "flux mode: aim window centre y"));
-  idle(fGen->DeclarePropertyWithUnit("aimHalfX", "m", aimHX, "flux mode: aim window half size x (0 = off)"));
-  idle(fGen->DeclarePropertyWithUnit("aimHalfY", "m", aimHY, "flux mode: aim window half size y (0 = off)"));
-
+  idle(fGen->DeclareProperty("mode", mode, "flux (stage 1) or file (stage 2)")).SetCandidates("flux file");
+  idle(fGen->DeclareProperty("inputFile", inputFile, "file mode: CSV with evt,q,x,y,z,px,py,pz (D1 frame, m, GeV/c)"));
+  idle(fGen->DeclareProperty("charge", charge, "flux: mu-, mu+ or mixed")).SetCandidates("mu- mu+ mixed");
+  idle(fGen->DeclareProperty("chargeRatio", chargeRatio, "flux: N(mu+)/N(mu-) for mixed"));
+  idle(fGen->DeclarePropertyWithUnit("Emin", "GeV", Emin, "flux: minimum total energy"));
+  idle(fGen->DeclarePropertyWithUnit("Emax", "GeV", Emax, "flux: maximum total energy"));
+  idle(fGen->DeclareProperty("spreadOnD1", spreadOnD1, "flux: uniform start point on D1 (else its centre)"));
+  idle(fGen->DeclarePropertyWithUnit("aimX", "m", aimX, "flux: aim window centre x on the plane z = aimZ"));
+  idle(fGen->DeclarePropertyWithUnit("aimY", "m", aimY, "flux: aim window centre y"));
+  idle(fGen->DeclarePropertyWithUnit("aimZ", "m", aimZ, "flux: depth of the aim plane (0: rock1Depth)"));
+  idle(fGen->DeclarePropertyWithUnit("aimHalfX", "m", aimHX, "flux: aim window half size x (0 = off)"));
+  idle(fGen->DeclarePropertyWithUnit("aimHalfY", "m", aimHY, "flux: aim window half size y (0 = off)"));
   fRun = new G4GenericMessenger(this, "/cr4ermes/run/", "Output and bookkeeping");
   idle(fRun->DeclareProperty("output", output, "output base name: <output>_run<N>.json and _nt_muons_t*.csv"));
-  idle(fRun->DeclareProperty("keepSecondaries", keepSecondaries,
-                             "track secondaries born within secWindow of D1/D2 (else all are killed)"));
-  idle(fRun->DeclarePropertyWithUnit("secWindow", "m", secWindow, "see keepSecondaries"));
-  idle(fRun->DeclareProperty("seed", seed, "0 = fresh random seed per run, else seed+runID"));
+  idle(fRun->DeclareProperty("seed", seed, "0 = fresh random seed per run, else seed + runID"));
 }
 
 Config::~Config() { delete fGen; delete fRun; }
@@ -60,21 +55,18 @@ Config::~Config() { delete fGen; delete fRun; }
 G4String Config::Describe() const
 {
   std::ostringstream s;
-  s << "{\"mode\": \"" << mode << "\", \"charge\": \"" << charge << "\", \"chargeRatio\": " << chargeRatio
-    << ", \"Emin_GeV\": " << Emin / GeV << ", \"Emax_GeV\": " << Emax / GeV << ", \"energy_GeV\": " << energy / GeV
-    << ", \"gunTheta_deg\": " << gunTheta / deg << ", \"gunPhi_deg\": " << gunPhi / deg << ", \"gunFrame\": \""
-    << gunFrame << "\", \"spreadOnD1\": " << (spreadOnD1 ? "true" : "false")
-    << ", \"aim_m\": [" << aimX / m << ", " << aimY / m << ", " << aimHX / m << ", " << aimHY / m << "]"
-    << ", \"keepSecondaries\": " << (keepSecondaries ? "true" : "false") << ", \"secWindow_m\": " << secWindow / m
-    << ", \"physList\": \"" << physList << "\"}";
+  s << std::setprecision(12) << "{\"mode\": \"" << mode << "\", \"inputFile\": \"" << inputFile << "\", \"charge\": \"" << charge
+    << "\", \"chargeRatio\": " << chargeRatio << ", \"Emin_GeV\": " << Emin / GeV << ", \"Emax_GeV\": " << Emax / GeV
+    << ", \"spreadOnD1\": " << (spreadOnD1 ? "true" : "false") << ", \"aim_m\": [" << aimX / m << ", " << aimY / m
+    << ", " << aimZ / m << ", " << aimHX / m << ", " << aimHY / m << "], \"physList\": \"" << physList << "\"}";
   return s.str();
 }
 
 // =============================================================================================
-// Flux model
+// Flux model: Guan et al. 2015 (arXiv:1509.06176), sea level
 // =============================================================================================
 namespace flux {
-static G4double CosStar(G4double c)  // Chirkin's effective cos(zenith) for a curved atmosphere
+static G4double CosStar(G4double c)
 {
   const G4double P1 = 0.102573, P2 = -0.068287, P3 = 0.958633, P4 = 0.0407253, P5 = 0.817285;
   return std::sqrt((c * c + P1 * P1 + P2 * std::pow(c, P3) + P4 * std::pow(c, P5)) / (1 + P1 * P1 + P2 + P4));
@@ -91,7 +83,7 @@ G4double Intensity(G4double E, G4double c)
 G4double Rate(G4double Emin, G4double Emax, const G4ThreeVector& n, G4double area_cm2)
 {
   const G4int nE = 400, nC = 200, nP = 360;
-  std::vector<G4double> proj(nC);  // P(c) = integral over azimuth of max(0, s.n)
+  std::vector<G4double> proj(nC);
   for (G4int ic = 0; ic < nC; ++ic) {
     const G4double c = (ic + 0.5) / nC, s = std::sqrt(1 - c * c);
     G4double acc = 0;
@@ -113,136 +105,164 @@ G4double Rate(G4double Emin, G4double Emax, const G4ThreeVector& n, G4double are
 }  // namespace flux
 
 // =============================================================================================
+// Input file (stage 2): loaded once, shared by all threads
+// =============================================================================================
+namespace {
+struct InRow { G4int evt, q; G4double x, y, z, px, py, pz; };
+std::vector<InRow> gRows;
+G4String gLoaded;
+G4Mutex gMutex = G4MUTEX_INITIALIZER;
+
+void LoadInput(const G4String& path)
+{
+  G4AutoLock lock(&gMutex);
+  if (gLoaded == path) return;
+  std::ifstream in(path);
+  if (!in) G4Exception("PrimaryGenerator", "CR4-101", FatalException, ("cannot open input file " + path).c_str());
+  std::string line;
+  std::getline(in, line);
+  std::map<std::string, int> col;
+  { std::stringstream ss(line); std::string name; int i = 0;
+    while (std::getline(ss, name, ',')) { name.erase(name.find_last_not_of(" \r\n\t") + 1); col[name] = i++; } }
+  for (const char* need : {"evt", "q", "x", "y", "z", "px", "py", "pz"})
+    if (!col.count(need))
+      G4Exception("PrimaryGenerator", "CR4-102", FatalException, (std::string("input file lacks column ") + need).c_str());
+  gRows.clear();
+  while (std::getline(in, line)) {
+    if (line.empty()) continue;
+    std::vector<double> v; std::stringstream ss(line); std::string tok;
+    while (std::getline(ss, tok, ',')) v.push_back(std::stod(tok));
+    gRows.push_back({G4int(v[col["evt"]]), G4int(v[col["q"]]), v[col["x"]], v[col["y"]], v[col["z"]],
+                     v[col["px"]], v[col["py"]], v[col["pz"]]});
+  }
+  gLoaded = path;
+  G4cout << "### read " << gRows.size() << " muons from " << path << G4endl;
+}
+}  // namespace
+
+// =============================================================================================
 // Primary generator
 // =============================================================================================
-PrimaryGenerator::PrimaryGenerator(const Detector* det, const Config* cfg, RunAction* run)
-  : fDet(det), fCfg(cfg), fRun(run), fGun(new G4ParticleGun(1)) {}
+PrimaryGenerator::PrimaryGenerator(const Detector* det, const Config* cfg, RunAction* run, EventAction* ev)
+  : fDet(det), fCfg(cfg), fRun(run), fEv(ev), fGun(new G4ParticleGun(1)) {}
 
 PrimaryGenerator::~PrimaryGenerator() { delete fGun; }
+
+void PrimaryGenerator::GeneratePrimaries(G4Event* evt)
+{
+  if (fCfg->mode == "file") FromFile(evt);
+  else FromFlux(evt);
+}
 
 void PrimaryGenerator::PrepareFlux()
 {
   const G4double Emin = fCfg->Emin / GeV, Emax = fCfg->Emax / GeV;
-  const G4ThreeVector n = fDet->NormalLab();
+  const G4ThreeVector n = fDet->SkyNormalLab();
   if (Emin == fCacheEmin && Emax == fCacheEmax && n == fCacheN) return;
   fCacheEmin = Emin; fCacheEmax = Emax; fCacheN = n;
   fMaxRatio = 0;
-  const G4int nE = 300, nC = 300;
-  for (G4int ie = 0; ie <= nE; ++ie) {
-    const G4double E = Emin * std::pow(Emax / Emin, G4double(ie) / nE);
-    for (G4int ic = 1; ic <= nC; ++ic)
-      fMaxRatio = std::max(fMaxRatio, flux::Intensity(E, G4double(ic) / nC) * std::pow(E, kGamma));
+  for (G4int ie = 0; ie <= 300; ++ie) {
+    const G4double E = Emin * std::pow(Emax / Emin, ie / 300.);
+    for (G4int ic = 1; ic <= 300; ++ic)
+      fMaxRatio = std::max(fMaxRatio, flux::Intensity(E, ic / 300.) * std::pow(E, kGamma));
   }
-  fMaxRatio *= 1.2;   // safety margin (projection factor <= 1 is already accounted for)
+  fMaxRatio *= 1.2;
 }
 
-void PrimaryGenerator::GeneratePrimaries(G4Event* evt)
+void PrimaryGenerator::FromFlux(G4Event* evt)
 {
-  // charge
   G4ParticleDefinition* pd = G4MuonMinus::Definition();
   if (fCfg->charge == "mu+") pd = G4MuonPlus::Definition();
   else if (fCfg->charge == "mixed" && G4UniformRand() < fCfg->chargeRatio / (1 + fCfg->chargeRatio))
     pd = G4MuonPlus::Definition();
 
-  // start point: on the D1 top face, 1 um outside it
+  const G4double half = 0.5 * fDet->D1Size();
   G4double lx = 0, ly = 0;
   auto samplePos = [&] {
-    if (fCfg->spreadOnD1) { lx = (G4UniformRand() - 0.5) * fDet->D1X(); ly = (G4UniformRand() - 0.5) * fDet->D1Y(); }
+    if (fCfg->spreadOnD1) { lx = (2 * G4UniformRand() - 1) * half; ly = (2 * G4UniformRand() - 1) * half; }
   };
   samplePos();
-  const G4ThreeVector n = fDet->NormalLab();
+  const G4ThreeVector n = fDet->SkyNormalLab();
+  const G4double zAim = fCfg->aimZ > 0 ? fCfg->aimZ : fDet->Rock1Depth();
+  const G4bool aiming = fCfg->aimHX > 0 && fCfg->aimHY > 0;
 
-  G4double Etot;       // total energy
-  G4ThreeVector sky;   // unit vector pointing to where the muon comes from (lab)
-  if (fCfg->mode == "gun") {
-    Etot = fCfg->energy;
-    const G4double th = fCfg->gunTheta, ph = fCfg->gunPhi;
-    const G4ThreeVector s(std::sin(th) * std::cos(ph), std::sin(th) * std::sin(ph), std::cos(th));
-    sky = (fCfg->gunFrame == "lab") ? s : fDet->ToLab(s);
-    if (sky.dot(n) <= 0)
-      G4Exception("PrimaryGenerator", "CR4-101", JustWarning, "gun direction does not enter D1 from above");
-  } else {
-    PrepareFlux();
-    const G4double a = std::pow(fCacheEmin, 1 - kGamma), b = std::pow(fCacheEmax, 1 - kGamma);
-    G4double E = 0;
-    for (;;) {
-      E = std::pow(a + G4UniformRand() * (b - a), 1 / (1 - kGamma));   // E^-gamma proposal (GeV)
-      const G4double c = G4UniformRand(), s = std::sqrt(1 - c * c), ph = twopi * G4UniformRand();
-      sky.set(s * std::cos(ph), s * std::sin(ph), c);                  // uniform in solid angle, upper hemisphere
-      const G4double proj = sky.dot(n);                                 // muons must enter the D1 top face
-      if (proj <= 0) continue;
-      const G4double r = flux::Intensity(E, c) * std::pow(E, kGamma) * proj;
-      if (r > fMaxRatio)
-        G4Exception("PrimaryGenerator", "CR4-102", JustWarning, "rejection bound exceeded");
-      if (G4UniformRand() * fMaxRatio >= r) continue;
-      // accepted from the flux; optional aim window (straight line to the D2 top plane)
-      const G4bool aiming = fCfg->aimHX > 0 && fCfg->aimHY > 0;
-      G4bool hit = true;
-      if (aiming) {
-        const G4ThreeVector d = fDet->ToStack(-sky);
-        const G4double s = fDet->PlaneZ(4) / d.z();
-        hit = std::abs(lx + s * d.x() - fCfg->aimX) < fCfg->aimHX && std::abs(ly + s * d.y() - fCfg->aimY) < fCfg->aimHY;
-      }
-      fRun->CountFlux(hit);
-      if (hit) break;
-      samplePos();
+  PrepareFlux();
+  const G4double a = std::pow(fCacheEmin, 1 - kGamma), b = std::pow(fCacheEmax, 1 - kGamma);
+  G4double E = 0;
+  G4ThreeVector sky;
+  for (;;) {
+    E = std::pow(a + G4UniformRand() * (b - a), 1 / (1 - kGamma));
+    const G4double c = G4UniformRand(), s = std::sqrt(1 - c * c), ph = twopi * G4UniformRand();
+    sky.set(s * std::cos(ph), s * std::sin(ph), c);
+    const G4double proj = sky.dot(n);
+    if (proj <= 0) continue;
+    const G4double r = flux::Intensity(E, c) * std::pow(E, kGamma) * proj;
+    if (r > fMaxRatio) G4Exception("PrimaryGenerator", "CR4-103", JustWarning, "rejection bound exceeded");
+    if (G4UniformRand() * fMaxRatio >= r) continue;
+    G4bool hit = true;
+    if (aiming) {
+      const G4ThreeVector d = fDet->ToFrame(-sky);
+      const G4double sl = zAim / d.z();
+      hit = std::abs(lx + sl * d.x() - fCfg->aimX) < fCfg->aimHX && std::abs(ly + sl * d.y() - fCfg->aimY) < fCfg->aimHY;
     }
-    Etot = E * GeV;
+    fRun->CountFlux(hit);
+    if (hit) break;
+    samplePos();
   }
-
-  const G4double Ekin = Etot - pd->GetPDGMass();
+  const G4double Ekin = E * GeV - pd->GetPDGMass();
   fGun->SetParticleDefinition(pd);
   fGun->SetParticleEnergy(Ekin > 0 ? Ekin : 1 * keV);
-  fGun->SetParticlePosition(fDet->ToLab(G4ThreeVector(lx, ly, 1 * um)));
+  fGun->SetParticlePosition(fDet->ToLab(G4ThreeVector(lx, ly, -1 * um)));
   fGun->SetParticleMomentumDirection(-sky);
   fGun->GeneratePrimaryVertex(evt);
 }
 
-// =============================================================================================
-// Process codes (also written to the .json)
-// =============================================================================================
-G4int ProcCode(const G4String& n)
+void PrimaryGenerator::FromFile(G4Event* evt)
 {
-  static const std::pair<const char*, G4int> table[] = {
-    {"Transportation", 0}, {"CoupledTransportation", 0}, {"muMsc", 1}, {"msc", 1}, {"muIoni", 2},
-    {"muBrems", 3}, {"muPairProd", 4}, {"muonNuclear", 5}, {"CoulombScat", 6}, {"Decay", 7},
-    {"DecayWithSpin", 7}, {"muMinusCaptureAtRest", 8}};
-  for (const auto& p : table) if (n == p.first) return p.second;
-  return 99;
+  LoadInput(fCfg->inputFile);
+  const G4int i = evt->GetEventID();
+  if (i >= G4int(gRows.size()))
+    G4Exception("PrimaryGenerator", "CR4-104", FatalException, "more events requested than rows in the input file");
+  const InRow& r = gRows[i];
+  G4ParticleDefinition* pd = G4MuonMinus::Definition();
+  if (r.q > 0) pd = G4MuonPlus::Definition();
+  const G4ThreeVector p(r.px, r.py, r.pz);   // GeV/c, D1 frame
+  const G4double pmag = p.mag() * GeV, mass = pd->GetPDGMass();
+  const G4ThreeVector u = p.unit();
+  fEv->Rec().evt_in = r.evt;
+  fGun->SetParticleDefinition(pd);
+  fGun->SetParticleEnergy(std::sqrt(pmag * pmag + mass * mass) - mass);
+  fGun->SetParticlePosition(fDet->ToLab(G4ThreeVector(r.x, r.y, r.z) * m + 1 * um * u));
+  fGun->SetParticleMomentumDirection(fDet->ToLab(u));
+  fGun->GeneratePrimaryVertex(evt);
 }
-static const char* kProcCodesJson =
-  "{\"0\": \"Transportation\", \"1\": \"muMsc\", \"2\": \"muIoni\", \"3\": \"muBrems\", \"4\": \"muPairProd\", "
-  "\"5\": \"muonNuclear\", \"6\": \"CoulombScat\", \"7\": \"Decay\", \"8\": \"muMinusCaptureAtRest\", \"99\": \"other\"}";
 
 // =============================================================================================
 // Run action
 // =============================================================================================
 namespace {
-struct Booker {
-  G4AnalysisManager* am;
-  void operator()(const std::string& n, G4int&) { am->CreateNtupleIColumn(n); }
-  void operator()(const std::string& n, G4double&) { am->CreateNtupleDColumn(n); }
+struct HeaderWriter {
+  std::ostream& o; bool first = true;
+  template <class T> void operator()(const std::string& n, T&) { o << (first ? "" : ",") << n; first = false; }
 };
-struct Filler {
-  G4AnalysisManager* am;
-  G4int id = 0;
-  void operator()(const std::string&, G4int& v) { am->FillNtupleIColumn(id++, v); }
-  void operator()(const std::string&, G4double& v) { am->FillNtupleDColumn(id++, v); }
+struct RowWriter {
+  std::ostream& o; bool first = true;
+  template <class T> void operator()(const std::string&, T& v) { o << (first ? "" : ",") << v; first = false; }
 };
 }  // namespace
 
 RunAction::RunAction(const Detector* det, const Config* cfg) : fDet(det), fCfg(cfg)
 {
-  auto am = G4AnalysisManager::Instance();
-  am->SetDefaultFileType("csv");   // plain text; one file per worker thread (see cr4ermes_io.load)
-  am->SetVerboseLevel(0);
-  am->CreateNtuple("muons", "CR4ERMES primary muons");
-  EventRecord r;
-  r.Visit(Booker{am});
-  am->FinishNtuple();
   auto acc = G4AccumulableManager::Instance();
   acc->Register(fNFlux);
   acc->Register(fNAim);
+}
+
+void RunAction::WriteRow(EventRecord& r)
+{
+  if (!fOut.is_open()) return;
+  r.Visit(RowWriter{fOut});
+  fOut << "\n";
 }
 
 void RunAction::BeginOfRunAction(const G4Run* run)
@@ -253,38 +273,55 @@ void RunAction::BeginOfRunAction(const G4Run* run)
     fSeed = fCfg->seed ? fCfg->seed + run->GetRunID() : G4int(std::random_device{}() & 0x7fffffff);
     G4Random::setTheSeed(fSeed);
     fRateHz = (fCfg->mode == "flux")
-      ? flux::Rate(fCfg->Emin / GeV, fCfg->Emax / GeV, fDet->NormalLab(), fDet->D1X() * fDet->D1Y() / cm2) : 0;
-    G4cout << "### Run " << run->GetRunID() << " -> " << fBase << " (.json, _nt_muons*.csv)  seed=" << fSeed;
+      ? flux::Rate(fCfg->Emin / GeV, fCfg->Emax / GeV, fDet->SkyNormalLab(),
+                   fDet->D1Size() * fDet->D1Size() / cm2) : 0;
+    G4cout << "### Run " << run->GetRunID() << " (stage " << fDet->Stage() << ") -> " << fBase << "  seed=" << fSeed;
     if (fRateHz > 0) G4cout << "  flux rate on D1 = " << fRateHz << " Hz";
     G4cout << G4endl;
   }
-  G4AnalysisManager::Instance()->OpenFile(fBase + ".csv");
+  if (!IsMaster()) {
+    fOut.open(fBase + "_t" + std::to_string(G4Threading::G4GetThreadId()) + ".csv");
+    fOut << std::setprecision(12);
+    EventRecord r;
+    r.Visit(HeaderWriter{fOut});
+    fOut << "\n";
+  }
 }
 
 void RunAction::EndOfRunAction(const G4Run* run)
 {
-  auto am = G4AnalysisManager::Instance();
-  am->Write();
-  am->CloseFile();
+  if (fOut.is_open()) fOut.close();
   G4AccumulableManager::Instance()->Merge();
   if (!IsMaster()) return;
-
+  {  // merge the per-thread files into <base>.csv
+    std::ofstream all(fBase + ".csv");
+    G4bool header = false;
+    for (G4int t = 0; t < 1024; ++t) {
+      const std::string f = fBase + "_t" + std::to_string(t) + ".csv";
+      std::ifstream in(f);
+      if (!in) { if (t > 0) break; else continue; }
+      std::string line;
+      std::getline(in, line);
+      if (!header) { all << line << "\n"; header = true; }
+      while (std::getline(in, line)) all << line << "\n";
+      in.close();
+      std::remove(f.c_str());
+    }
+  }
   const G4int N = run->GetNumberOfEvent();
   const G4double aimFrac = fNFlux.GetValue() > 0 ? fNAim.GetValue() / fNFlux.GetValue() : 1.;
-  const G4double rateEff = fRateHz * aimFrac;   // real-time rate of the muons that were actually simulated
+  const G4double rateEff = fRateHz * aimFrac;
   std::ofstream js(fBase + ".json");
-  js << "{\n  \"run\": " << run->GetRunID() << ",\n  \"nEvents\": " << N << ",\n  \"seed\": " << fSeed
-     << ",\n  \"geant4\": \"" << G4Version << "\""
+  js << std::setprecision(12);
+  js << "{\n  \"run\": " << run->GetRunID() << ",\n  \"stage\": " << fDet->Stage() << ",\n  \"nEvents\": " << N
+     << ",\n  \"seed\": " << fSeed << ",\n  \"geant4\": \"" << G4Version << "\""
      << ",\n  \"fluxModel\": \"Guan et al. 2015 (arXiv:1509.06176), sea level\""
-     << ",\n  \"fluxRate_Hz\": " << fRateHz
-     << ",\n  \"aimFraction\": " << aimFrac << ",\n  \"nFluxGenerated\": " << fNFlux.GetValue()
+     << ",\n  \"fluxRate_Hz\": " << fRateHz << ",\n  \"aimFraction\": " << aimFrac
      << ",\n  \"exposure_s\": " << (rateEff > 0 ? N / rateEff : 0.)
      << ",\n  \"geometry\": " << fDet->Describe() << ",\n  \"config\": " << fCfg->Describe()
-     << ",\n  \"processCodes\": " << kProcCodesJson
-     << ",\n  \"fateCodes\": {\"0\": \"exited through D2 bottom\", \"1\": \"escaped elsewhere\", \"2\": \"stopped or decayed\"}"
-     << ",\n  \"volumeCodes\": {\"-1\": \"outside\", \"0\": \"D1\", \"1\": \"Slab1\", \"2\": \"Vein\", \"3\": \"Slab2\", \"4\": \"D2\"}"
-     << ",\n  \"planes\": [\"D1 top\", \"D1 bottom / slab1 top\", \"vein top\", \"vein bottom / slab2 top\", \"D2 top\", \"D2 bottom\"]"
-     << ",\n  \"units\": {\"position\": \"mm (stack frame)\", \"E\": \"GeV, total energy\", \"edep\": \"MeV\", "
+     << ",\n  \"fateCodes\": {\"0\": \"reached the end face\", \"1\": \"left through the side\", "
+        "\"2\": \"stopped or decayed\", \"3\": \"went back or other\"}"
+     << ",\n  \"units\": {\"position\": \"m (D1 frame)\", \"momentum\": \"GeV/c (D1 frame)\", \"E\": \"GeV, total\", "
         "\"t\": \"ns\", \"L\": \"m (path length)\", \"angles\": \"rad\"}\n}\n";
 }
 
@@ -293,8 +330,10 @@ void RunAction::EndOfRunAction(const G4Run* run)
 // =============================================================================================
 void EventAction::BeginOfEventAction(const G4Event* evt)
 {
+  const G4int keep = fRec.evt_in;   // set by the generator before this call in file mode
   fRec = EventRecord();
   fRec.evt = evt->GetEventID();
+  fRec.evt_in = keep;
 }
 
 void EventAction::EndOfEventAction(const G4Event* evt)
@@ -302,107 +341,68 @@ void EventAction::EndOfEventAction(const G4Event* evt)
   const auto vtx = evt->GetPrimaryVertex(0);
   const auto prim = vtx->GetPrimary(0);
   const G4ThreeVector dir = prim->GetMomentumDirection(), sky = -dir;
-  const G4ThreeVector p0 = fDet->ToStack(vtx->GetPosition()), u0 = fDet->ToStack(dir);
+  const G4ThreeVector p0 = fDet->ToFrame(vtx->GetPosition()), u0 = fDet->ToFrame(dir);
   fRec.pdg = prim->GetPDGcode();
+  fRec.q = fRec.pdg == -13 ? 1 : -1;
   fRec.E0 = prim->GetTotalEnergy() / GeV;
   fRec.zen0 = std::acos(sky.z());
   fRec.azi0 = std::atan2(sky.y(), sky.x());
-  fRec.x0 = p0.x() / mm; fRec.y0 = p0.y() / mm;
+  fRec.x0 = p0.x() / m; fRec.y0 = p0.y() / m; fRec.z0 = p0.z() / m;
   fRec.u0x = u0.x(); fRec.u0y = u0.y(); fRec.u0z = u0.z();
-
-  auto am = G4AnalysisManager::Instance();
-  fRec.Visit(Filler{am});
-  am->AddNtupleRow();
+  fRun->WriteRow(fRec);
+  fRec.evt_in = -1;
 }
 
 // =============================================================================================
-// Stepping action
+// Stepping action: record the muon where it leaves the rock, then stop it
 // =============================================================================================
-void SteppingAction::Record(G4int k, const G4StepPoint* pt, const G4Track* trk)
+void SteppingAction::Finish(G4int fate, const G4StepPoint* pt, G4Track* trk)
 {
   auto& r = fEv->Rec();
-  auto& h = r.p[k];
-  if (h.hit) { ++r.nRecross; return; }   // keep the first crossing
-  const G4ThreeVector x = fDet->ToStack(pt->GetPosition()), u = fDet->ToStack(pt->GetMomentumDirection());
-  h.hit = 1;
-  h.x = x.x() / mm; h.y = x.y() / mm; h.z = x.z() / mm;
-  h.ux = u.x(); h.uy = u.y(); h.uz = u.z();
-  h.E = pt->GetTotalEnergy() / GeV;
-  h.t = pt->GetGlobalTime() / ns;
-  h.L = trk->GetTrackLength() / m;
+  if (r.fate >= 0) return;
+  const G4ThreeVector x = fDet->ToFrame(pt->GetPosition()), p = fDet->ToFrame(pt->GetMomentum());
+  r.fate = fate;
+  r.x = x.x() / m; r.y = x.y() / m; r.z = x.z() / m;
+  r.px = p.x() / GeV; r.py = p.y() / GeV; r.pz = p.z() / GeV;
+  r.E = pt->GetTotalEnergy() / GeV;
+  r.t = pt->GetGlobalTime() / ns;
+  r.L = trk->GetTrackLength() / m;
+  trk->SetTrackStatus(fStopAndKill);
 }
 
 void SteppingAction::UserSteppingAction(const G4Step* step)
 {
-  const G4Track* trk = step->GetTrack();
+  G4Track* trk = step->GetTrack();
+  if (trk->GetParentID() != 0) return;
   const G4StepPoint* pre = step->GetPreStepPoint();
   const G4StepPoint* post = step->GetPostStepPoint();
-  const Vol vPre = fDet->Classify(pre->GetTouchableHandle()->GetVolume()->GetLogicalVolume());
   const auto postPV = post->GetTouchableHandle()->GetVolume();
-  const Vol vPost = postPV ? fDet->Classify(postPV->GetLogicalVolume()) : kOther;
-  const G4bool entering = post->GetStepStatus() == fGeomBoundary && vPost != vPre;
-  auto& r = fEv->Rec();
+  const G4bool inRock = fDet->IsRock(pre->GetTouchableHandle()->GetVolume()->GetLogicalVolume());
+  const G4bool leaving = inRock && post->GetStepStatus() == fGeomBoundary &&
+                         !(postPV && fDet->IsRock(postPV->GetLogicalVolume()));
+  const G4double tol = 1e-3 * mm;
 
-  // --- secondaries (only present with keepSecondaries) ---
-  if (trk->GetParentID() != 0) {
-    if (entering && trk->GetDefinition()->GetPDGCharge() != 0) {
-      if (vPost == kD1) ++r.nSecD1;
-      if (vPost == kD2) ++r.nSecD2;
+  if (leaving) {
+    const G4ThreeVector x = fDet->ToFrame(post->GetPosition());
+    G4int fate = 1;
+    if (fDet->Stage() == 1) {
+      if (std::abs((x - fDet->VeinEntryPoint()).dot(fDet->VeinNormal())) < tol) fate = 0;
+      else if (std::abs(x.z()) < tol) fate = 3;
+    } else {
+      if (std::abs((x - fDet->EndPoint()).dot(fDet->EndNormal())) < tol) fate = 0;
+      else if (std::abs((x - fDet->VeinExitPoint()).dot(fDet->VeinNormal())) < tol) fate = 3;
     }
-    if (vPre == kD1) r.edepSecD1 += step->GetTotalEnergyDeposit() / MeV;
-    if (vPre == kD2) r.edepSecD2 += step->GetTotalEnergyDeposit() / MeV;
+    Finish(fate, post, trk);
     return;
   }
-
-  // --- primary muon ---
-  if (vPre == kD1) r.edepD1 += step->GetTotalEnergyDeposit() / MeV;
-  if (vPre == kD2) r.edepD2 += step->GetTotalEnergyDeposit() / MeV;
-
-  const G4VProcess* proc = post->GetProcessDefinedStep();
-  const G4int pc = proc ? ProcCode(proc->GetProcessName()) : -1;
-  if (vPre != kOther) {   // single-step extremes, in matter only
-    const G4double dE = (pre->GetKineticEnergy() - post->GetKineticEnergy()) / GeV;
-    const G4double dTh = pre->GetMomentumDirection().angle(post->GetMomentumDirection());
-    const G4double z = fDet->ToStack(post->GetPosition()).z() / mm;
-    if (dE > r.maxLoss) { r.maxLoss = dE; r.maxLossZ = z; r.maxLossProc = pc; }
-    if (dTh > r.maxDefl) { r.maxDefl = dTh; r.maxDeflZ = z; r.maxDeflProc = pc; }
-  }
-
-  if (entering) {
-    G4int k = -1;
-    switch (vPost) {
-      case kD1: k = 0; break;
-      case kSlab1: k = 1; break;
-      case kVein: k = 2; break;
-      case kSlab2: k = 3; break;
-      case kD2: k = 4; break;
-      default: if (vPre == kD2) k = 5;
-    }
-    if (k >= 0) Record(k, post, trk);
-  }
-
-  const G4bool leftWorld = post->GetStepStatus() == fWorldBoundary;
-  if (leftWorld || trk->GetTrackStatus() == fStopAndKill || trk->GetTrackStatus() == fKillTrackAndSecondaries) {
-    r.fate = r.p[5].hit ? 0 : (leftWorld ? 1 : 2);
-    r.fateVol = leftWorld ? kOther : vPre;
-    r.endProc = pc;
-    const G4ThreeVector x = fDet->ToStack(post->GetPosition());
-    r.xEnd = x.x() / mm; r.yEnd = x.y() / mm; r.zEnd = x.z() / mm;
-    r.Eend = post->GetTotalEnergy() / GeV;
-  }
+  if (post->GetStepStatus() == fWorldBoundary) { Finish(3, post, trk); return; }
+  if (trk->GetTrackStatus() == fStopAndKill || trk->GetTrackStatus() == fKillTrackAndSecondaries)
+    Finish(2, post, trk);
 }
 
-// =============================================================================================
-// Stacking action
-// =============================================================================================
 G4ClassificationOfNewTrack StackingAction::ClassifyNewTrack(const G4Track* trk)
 {
-  if (trk->GetParentID() == 0) return fUrgent;
-  if (!fCfg->keepSecondaries) return fKill;
-  const auto pd = trk->GetDefinition();
-  if (pd->GetPDGCharge() == 0 && pd->GetLeptonNumber() != 0) return fKill;   // neutrinos
-  const G4double z = fDet->ToStack(trk->GetPosition()).z(), w = fCfg->secWindow;
-  return (z > fDet->PlaneZ(1) - w || z < fDet->PlaneZ(4) + w) ? fUrgent : fKill;
+  return trk->GetParentID() == 0 ? fUrgent : fKill;
 }
 
 // =============================================================================================
@@ -412,9 +412,9 @@ void ActionInitialization::Build() const
 {
   auto run = new RunAction(fDet, fCfg);
   SetUserAction(run);
-  SetUserAction(new PrimaryGenerator(fDet, fCfg, run));
-  auto ev = new EventAction(fDet);
+  auto ev = new EventAction(fDet, run);
   SetUserAction(ev);
+  SetUserAction(new PrimaryGenerator(fDet, fCfg, run, ev));
   SetUserAction(new SteppingAction(fDet, ev));
-  SetUserAction(new StackingAction(fDet, fCfg));
+  SetUserAction(new StackingAction());
 }

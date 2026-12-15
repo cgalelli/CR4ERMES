@@ -1,165 +1,144 @@
 #include "Detector.hh"
 
 #include "G4Box.hh"
-#include "G4ChordFinder.hh"
-#include "G4ClassicalRK4.hh"
-#include "G4EqMagElectricField.hh"
 #include "G4Exception.hh"
-#include "G4FieldManager.hh"
 #include "G4GenericMessenger.hh"
+#include "G4IntersectionSolid.hh"
 #include "G4LogicalVolume.hh"
-#include "G4MagIntegratorDriver.hh"
 #include "G4Material.hh"
 #include "G4NistManager.hh"
 #include "G4PVPlacement.hh"
+#include "G4PhysicalConstants.hh"
 #include "G4SystemOfUnits.hh"
 #include "G4Transform3D.hh"
-#include "G4UniformElectricField.hh"
 #include <cmath>
+#include <iomanip>
 #include <sstream>
 
-Detector::Detector()
-  : fSlab1T(50 * m), fVeinT(1 * m), fSlab2T(50 * m),
-    fD1X(1 * m), fD1Y(1 * m), fD1T(1 * cm), fD2T(1 * cm), fLateral(2 * km)
-{
-  DefineMaterials();
-
-  fMsg = new G4GenericMessenger(this, "/cr4ermes/det/", "Geometry (PreInit only: one geometry per job)");
-  auto pre = [](G4GenericMessenger::Command& c) { c.SetStates(G4State_PreInit); c.SetToBeBroadcasted(false); };
-
-  pre(fMsg->DeclarePropertyWithUnit("tiltTheta", "deg", fTiltTheta,
-      "Zenith angle of the D1 normal (slope of the hillside). The whole stack is rotated."));
-  pre(fMsg->DeclarePropertyWithUnit("tiltPhi", "deg", fTiltPhi, "Azimuth of the D1 normal in the lab."));
-  pre(fMsg->DeclarePropertyWithUnit("slab1", "m", fSlab1T, "Thickness of rock slab between D1 and the vein."));
-  pre(fMsg->DeclarePropertyWithUnit("vein", "m", fVeinT, "Vein thickness (0 = no vein)."));
-  pre(fMsg->DeclarePropertyWithUnit("slab2", "m", fSlab2T, "Thickness of rock slab between the vein and D2."));
-  pre(fMsg->DeclarePropertyWithUnit("d1X", "cm", fD1X, "D1 full size along stack x."));
-  pre(fMsg->DeclarePropertyWithUnit("d1Y", "cm", fD1Y, "D1 full size along stack y."));
-  pre(fMsg->DeclarePropertyWithUnit("d1Thickness", "mm", fD1T, "D1 thickness."));
-  pre(fMsg->DeclarePropertyWithUnit("d2Thickness", "mm", fD2T, "D2 thickness (D2 spans the full lateral size)."));
-  pre(fMsg->DeclarePropertyWithUnit("lateral", "m", fLateral, "Full lateral size of slabs and D2."));
-  pre(fMsg->DeclareProperty("rockMaterial", fRockMat, "Material of the two slabs (StdRock, Quartz or any G4_ name)."));
-  pre(fMsg->DeclareProperty("veinMaterial", fVeinMat, "Material of the vein."));
-  pre(fMsg->DeclareProperty("detMaterial", fDetMat, "Material of D1 and D2."));
-  pre(fMsg->DeclareProperty("veinEField", fVeinE_kVm,
-      "Uniform E field in the vein, stack-frame components in kV/m (0 0 0 = off)."));
-}
-
-Detector::~Detector() { delete fMsg; }
-
-void Detector::DefineMaterials()
+Detector::Detector() : fD1Size(1 * m), fRock1(50 * m), fVeinT(1 * m), fRock2(50 * m), fLateral(2 * km)
 {
   auto nist = G4NistManager::Instance();
   nist->FindOrBuildMaterial("G4_Galactic");
-  nist->FindOrBuildMaterial("G4_PLASTIC_SC_VINYLTOLUENE");
-
-  // Standard rock, the reference medium of muon range tables
-  // (Groom, Mokhov & Striganov, At. Data Nucl. Data Tables 78 (2001) 183): Z=11, A=22, 2.65 g/cm3, I=136.4 eV.
+  // Standard rock (Groom, Mokhov & Striganov 2001): Z = 11, A = 22, 2.65 g/cm3, I = 136.4 eV
   auto rock = new G4Material("StdRock", 11., 22. * g / mole, 2.65 * g / cm3, kStateSolid);
   rock->GetIonisation()->SetMeanExcitationEnergy(136.4 * eV);
-
-  // alpha-quartz, SiO2 by atom count (NIST's G4_SILICON_DIOXIDE has the fused-silica density 2.32).
+  // alpha-quartz, SiO2 by atom count, 2.65 g/cm3
   auto quartz = new G4Material("Quartz", 2.65 * g / cm3, 2, kStateSolid);
   quartz->AddElement(nist->FindOrBuildElement("Si"), 1);
   quartz->AddElement(nist->FindOrBuildElement("O"), 2);
   quartz->GetIonisation()->SetMeanExcitationEnergy(139.2 * eV);
+
+  fMsg = new G4GenericMessenger(this, "/cr4ermes/det/", "Geometry (PreInit only: one geometry per job)");
+  auto pre = [](G4GenericMessenger::Command& c) { c.SetStates(G4State_PreInit); c.SetToBeBroadcasted(false); };
+  pre(fMsg->DeclareProperty("stage", fStage, "1: D1 -> rock 1 -> vein entry face; 2: vein exit face -> rock 2 -> end face"));
+  pre(fMsg->DeclarePropertyWithUnit("d1Zenith", "deg", fD1Zenith, "Lab zenith angle of the sky-facing normal of D1"));
+  pre(fMsg->DeclarePropertyWithUnit("d1Azimuth", "deg", fD1Azimuth, "Lab azimuth of the sky-facing normal of D1"));
+  pre(fMsg->DeclarePropertyWithUnit("d1Size", "m", fD1Size, "Side of the square D1"));
+  pre(fMsg->DeclarePropertyWithUnit("rock1Depth", "m", fRock1, "Distance from D1 to the vein entry face, along the D1 axis"));
+  pre(fMsg->DeclarePropertyWithUnit("veinThickness", "m", fVeinT, "Vein thickness, along its normal"));
+  pre(fMsg->DeclarePropertyWithUnit("veinZenith", "deg", fVeinZenith, "Angle of the vein normal from the D1 +z axis"));
+  pre(fMsg->DeclarePropertyWithUnit("veinAzimuth", "deg", fVeinAzimuth, "Azimuth of the vein normal from the D1 x axis"));
+  pre(fMsg->DeclarePropertyWithUnit("rock2Depth", "m", fRock2, "Rock 2 thickness along the D1 axis, from the vein exit face"));
+  pre(fMsg->DeclarePropertyWithUnit("endZenith", "deg", fEndZenith, "Angle of the rock-2 end-face normal from the D1 +z axis"));
+  pre(fMsg->DeclarePropertyWithUnit("endAzimuth", "deg", fEndAzimuth, "Azimuth of the rock-2 end-face normal from the D1 x axis"));
+  pre(fMsg->DeclarePropertyWithUnit("lateral", "m", fLateral, "Full lateral size of both rocks (D1 frame x and y)"));
+  pre(fMsg->DeclareProperty("rockMaterial", fRockMat, "Rock material (StdRock, Quartz or any G4_ name)"));
 }
+
+Detector::~Detector() { delete fMsg; }
 
 G4Material* Detector::GetMat(const G4String& name) const
 {
   G4Material* m = G4Material::GetMaterial(name, false);
   if (!m) m = G4NistManager::Instance()->FindOrBuildMaterial(name);
-  if (!m) G4Exception("Detector::GetMat", "CR4-001", FatalException, ("Unknown material " + name).c_str());
+  if (!m) G4Exception("Detector", "CR4-001", FatalException, ("Unknown material " + name).c_str());
   return m;
 }
 
 G4VPhysicalVolume* Detector::Construct()
 {
-  if (fD1X > fLateral || fD1Y > fLateral)
-    G4Exception("Detector::Construct", "CR4-002", FatalException, "D1 larger than the lateral size.");
+  if (fStage != 1 && fStage != 2) G4Exception("Detector", "CR4-002", FatalException, "stage must be 1 or 2");
 
-  // plane z positions in the stack frame
-  fPlaneZ[0] = 0.;
-  fPlaneZ[1] = fPlaneZ[0] - fD1T;
-  fPlaneZ[2] = fPlaneZ[1] - fSlab1T;
-  fPlaneZ[3] = fPlaneZ[2] - fVeinT;
-  fPlaneZ[4] = fPlaneZ[3] - fSlab2T;
-  fPlaneZ[5] = fPlaneZ[4] - fD2T;
-
-  // rotation: stack +z -> lab direction (sin th cos ph, sin th sin ph, cos th)
+  // lab <- D1 frame: flip z (D1 +z points into the ground), then tilt and turn the sky normal
   fRot = G4RotationMatrix();
-  fRot.rotateY(fTiltTheta);
-  fRot.rotateZ(fTiltPhi);
+  fRot.rotateX(pi);
+  fRot.rotateY(fD1Zenith);
+  fRot.rotateZ(fD1Azimuth);
   fRotInv = fRot.inverse();
 
-  auto vac = GetMat("G4_Galactic");
-  const G4double above = 1 * m, below = 1 * m;
-  const G4double envTop = above, envBot = fPlaneZ[5] - below;
-  const G4double envHZ = 0.5 * (envTop - envBot), envZc = 0.5 * (envTop + envBot);
-  const G4double envHXY = 0.5 * fLateral + 1 * m;
+  fN = G4ThreeVector(std::sin(fVeinZenith) * std::cos(fVeinAzimuth), std::sin(fVeinZenith) * std::sin(fVeinAzimuth),
+                     std::cos(fVeinZenith));
+  const G4double nz = fN.z();
+  if (nz < 0.05) G4Exception("Detector", "CR4-003", FatalException, "veinZenith too close to 90 deg");
+  fM = G4ThreeVector(std::sin(fEndZenith) * std::cos(fEndAzimuth), std::sin(fEndZenith) * std::sin(fEndAzimuth),
+                     std::cos(fEndZenith));
+  if (fM.z() < 0.05) G4Exception("Detector", "CR4-006", FatalException, "endZenith too close to 90 deg");
 
-  const G4double worldH = 1.05 * (std::sqrt(2 * envHXY * envHXY + envHZ * envHZ) + std::abs(envZc)) + 1 * m;
-  auto worldLV = new G4LogicalVolume(new G4Box("World", worldH, worldH, worldH), vac, "World");
-  auto worldPV = new G4PVPlacement(nullptr, {}, worldLV, "World", nullptr, false, 0);
-
-  // Envelope = the stack frame. Placed so that the stack origin coincides with the lab origin.
-  auto envLV = new G4LogicalVolume(new G4Box("Envelope", envHXY, envHXY, envHZ), vac, "Envelope");
-  new G4PVPlacement(G4Transform3D(fRot, fRot * G4ThreeVector(0, 0, envZc)), envLV, "Envelope", worldLV, false, 0, true);
-
-  struct Layer { Vol id; const char* name; G4double hx, hy, zTop, zBot; G4String mat; };
-  const Layer layers[] = {
-    {kD1,    "D1",    0.5 * fD1X,     0.5 * fD1Y,     fPlaneZ[0], fPlaneZ[1], fDetMat},
-    {kSlab1, "Slab1", 0.5 * fLateral, 0.5 * fLateral, fPlaneZ[1], fPlaneZ[2], fRockMat},
-    {kVein,  "Vein",  0.5 * fLateral, 0.5 * fLateral, fPlaneZ[2], fPlaneZ[3], fVeinMat},
-    {kSlab2, "Slab2", 0.5 * fLateral, 0.5 * fLateral, fPlaneZ[3], fPlaneZ[4], fRockMat},
-    {kD2,    "D2",    0.5 * fLateral, 0.5 * fLateral, fPlaneZ[4], fPlaneZ[5], fDetMat},
-  };
-  fLV.fill(nullptr);
-  for (const auto& L : layers) {
-    const G4double hz = 0.5 * (L.zTop - L.zBot);
-    if (hz <= 0) continue;   // zero-thickness layer: skipped
-    auto lv = new G4LogicalVolume(new G4Box(L.name, L.hx, L.hy, hz), GetMat(L.mat), L.name);
-    new G4PVPlacement(nullptr, G4ThreeVector(0, 0, 0.5 * (L.zTop + L.zBot) - envZc), lv, L.name, envLV, false, 0, true);
-    fLV[L.id] = lv;
+  const G4double L = 0.5 * fLateral;
+  const G4double dz = (std::abs(fN.x()) + std::abs(fN.y())) * L / nz;   // span of an inclined face over the rocks
+  const G4double dzEnd = (std::abs(fM.x()) + std::abs(fM.y())) * L / fM.z();
+  const G4double zIn = fRock1, zOut = fRock1 + fVeinT / nz;
+  fZbot = zOut + fRock2;
+  if (zIn - dz <= 1 * cm) {
+    std::ostringstream msg; msg << "the vein entry face reaches D1 within the lateral size: need rock1Depth > " << dz / m << " m";
+    G4Exception("Detector", "CR4-004", FatalException, msg.str().c_str());
   }
+  if (fRock2 <= dz + dzEnd + 1 * cm) {
+    std::ostringstream msg; msg << "the vein exit face and the rock-2 end face cross within the lateral size: need rock2Depth > "
+                              << (dz + dzEnd) / m << " m";
+    G4Exception("Detector", "CR4-005", FatalException, msg.str().c_str());
+  }
+
+  auto vac = GetMat("G4_Galactic");
+  const G4double envH = fZbot + dzEnd + fLateral + 10 * m;
+  auto worldLV = new G4LogicalVolume(new G4Box("World", 2 * envH, 2 * envH, 2 * envH), vac, "World");
+  auto worldPV = new G4PVPlacement(nullptr, {}, worldLV, "World", nullptr, false, 0);
+  auto envLV = new G4LogicalVolume(new G4Box("Envelope", envH, envH, envH), vac, "Envelope");
+  new G4PVPlacement(G4Transform3D(fRot, G4ThreeVector()), envLV, "Envelope", worldLV, false, 0, true);
+
+  // half-space next to an inclined face: a huge box rotated so that one face lies on the plane
+  G4RotationMatrix rn; rn.rotateY(fVeinZenith); rn.rotateZ(fVeinAzimuth);   // rn * z = n
+  const G4double B = 4 * envH;
+  auto hs = new G4Box("HalfSpace", B, B, B);
+
+  G4VSolid* rock = nullptr;
+  G4double zc = 0;
+  if (fStage == 1) {
+    const G4double z0 = 0, z1 = zIn + dz + 1 * cm;
+    zc = 0.5 * (z0 + z1);
+    auto slab = new G4Box("Rock1Slab", L, L, 0.5 * (z1 - z0));
+    const G4ThreeVector c = VeinEntryPoint() - B * fN - G4ThreeVector(0, 0, zc);   // box on the D1 side of the face
+    rock = new G4IntersectionSolid("Rock1", slab, hs, G4Transform3D(rn, c));
+  } else {
+    const G4double z0 = zOut - dz - 1 * cm, z1 = fZbot + dzEnd + 1 * cm;
+    zc = 0.5 * (z0 + z1);
+    auto slab = new G4Box("Rock2Slab", L, L, 0.5 * (z1 - z0));
+    const G4ThreeVector c = VeinExitPoint() + B * fN - G4ThreeVector(0, 0, zc);    // box on the deep side of the exit face
+    auto cut = new G4IntersectionSolid("Rock2Cut", slab, hs, G4Transform3D(rn, c));
+    G4RotationMatrix rm; rm.rotateY(fEndZenith); rm.rotateZ(fEndAzimuth);         // rm * z = m
+    const G4ThreeVector ce = EndPoint() - B * fM - G4ThreeVector(0, 0, zc);        // box on the rock side of the end face
+    rock = new G4IntersectionSolid("Rock2", cut, hs, G4Transform3D(rm, ce));
+  }
+  fRockLV = new G4LogicalVolume(rock, GetMat(fRockMat), fStage == 1 ? "Rock1" : "Rock2");
+  new G4PVPlacement(nullptr, G4ThreeVector(0, 0, zc), fRockLV, fStage == 1 ? "Rock1" : "Rock2", envLV, false, 0, true);
   return worldPV;
-}
-
-void Detector::ConstructSDandField()
-{
-  // Hook for the piezoelectric field. Today: optional uniform field in the vein (per worker thread).
-  // Replace G4UniformElectricField with a field-map class when the piezo model is available.
-  if (fVeinE_kVm.mag2() == 0. || !fLV[kVein]) return;
-  const G4ThreeVector E = fRot * (fVeinE_kVm * (kilovolt / m));   // Geant4 fields live in the global frame
-  auto field = new G4UniformElectricField(E);
-  auto eq = new G4EqMagElectricField(field);
-  auto stepper = new G4ClassicalRK4(eq, 8);
-  auto driver = new G4MagInt_Driver(1e-3 * mm, stepper, stepper->GetNumberOfVariables());
-  auto fm = new G4FieldManager();
-  fm->SetDetectorField(field);
-  fm->SetChordFinder(new G4ChordFinder(driver));
-  fm->SetFieldChangesEnergy(true);
-  fLV[kVein]->SetFieldManager(fm, true);
-}
-
-Vol Detector::Classify(const G4LogicalVolume* lv) const
-{
-  for (G4int i = 0; i < 5; ++i)
-    if (lv && lv == fLV[i]) return static_cast<Vol>(i);
-  return kOther;
 }
 
 G4String Detector::Describe() const
 {
+  const G4ThreeVector pin = VeinEntryPoint(), pout = VeinExitPoint();
   std::ostringstream s;
-  s << "{\"tiltTheta_deg\": " << fTiltTheta / deg << ", \"tiltPhi_deg\": " << fTiltPhi / deg
-    << ", \"slab1_m\": " << fSlab1T / m << ", \"vein_m\": " << fVeinT / m << ", \"slab2_m\": " << fSlab2T / m
-    << ", \"d1X_m\": " << fD1X / m << ", \"d1Y_m\": " << fD1Y / m << ", \"d1Thickness_mm\": " << fD1T / mm
-    << ", \"d2Thickness_mm\": " << fD2T / mm << ", \"lateral_m\": " << fLateral / m
-    << ", \"rockMaterial\": \"" << fRockMat << "\", \"veinMaterial\": \"" << fVeinMat
-    << "\", \"detMaterial\": \"" << fDetMat << "\", \"veinEField_kVm_stack\": [" << fVeinE_kVm.x() << ", "
-    << fVeinE_kVm.y() << ", " << fVeinE_kVm.z() << "], \"planeZ_mm\": [";
-  for (G4int k = 0; k < kNPlanes; ++k) s << (k ? ", " : "") << fPlaneZ[k] / mm;
-  s << "]}";
+  s << std::setprecision(12) << "{\"stage\": " << fStage << ", \"d1Zenith_deg\": " << fD1Zenith / deg << ", \"d1Azimuth_deg\": "
+    << fD1Azimuth / deg << ", \"d1Size_m\": " << fD1Size / m << ", \"rock1Depth_m\": " << fRock1 / m
+    << ", \"veinThickness_m\": " << fVeinT / m << ", \"veinZenith_deg\": " << fVeinZenith / deg
+    << ", \"veinAzimuth_deg\": " << fVeinAzimuth / deg << ", \"rock2Depth_m\": " << fRock2 / m
+    << ", \"lateral_m\": " << fLateral / m << ", \"rockMaterial\": \"" << fRockMat << "\""
+    << ", \"veinNormal\": [" << fN.x() << ", " << fN.y() << ", " << fN.z() << "]"
+    << ", \"veinEntryPoint_m\": [" << pin.x() / m << ", " << pin.y() / m << ", " << pin.z() / m << "]"
+    << ", \"veinExitPoint_m\": [" << pout.x() / m << ", " << pout.y() / m << ", " << pout.z() / m << "]"
+    << ", \"zBottom_m\": " << fZbot / m << ", \"endZenith_deg\": " << fEndZenith / deg
+    << ", \"endAzimuth_deg\": " << fEndAzimuth / deg
+    << ", \"endNormal\": [" << fM.x() << ", " << fM.y() << ", " << fM.z() << "]"
+    << ", \"endPoint_m\": [0, 0, " << fZbot / m << "]}";
   return s.str();
 }

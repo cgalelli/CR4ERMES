@@ -1,4 +1,6 @@
-// CR4ERMES: atmospheric muons through D1 / rock / vein / rock / D2.   Usage: cr4ermes <macro>
+// CR4ERMES, two Geant4 stages around an external vein module.   Usage: cr4ermes <macro>
+//   stage 1: sea-level muons on D1 -> rock 1 -> state on the vein entry face   (/cr4ermes/det/stage 1, gen/mode flux)
+//   stage 2: muons from a file on the vein exit face -> rock 2 -> bottom plane  (/cr4ermes/det/stage 2, gen/mode file)
 // Physics list: env PHYSLIST (any Geant4 reference list), default FTFP_BERT_EMZ.
 #include "Actions.hh"
 #include "Detector.hh"
